@@ -1,14 +1,19 @@
 package com.vee.assistant
 
 import android.Manifest
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,8 +22,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -41,16 +49,53 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
+    private var tick by mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Crash reporter: saves the error so it can be shown on the next launch
+        val prefs = getSharedPreferences("crash", MODE_PRIVATE)
+        val lastCrash = prefs.getString("trace", null)
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            prefs.edit().putString("trace", android.util.Log.getStackTraceString(e)).commit()
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+
         super.onCreate(savedInstanceState)
+
+        if (lastCrash != null) {
+            prefs.edit().remove("trace").apply()
+            val tv = android.widget.TextView(this)
+            tv.text = lastCrash
+            tv.textSize = 11f
+            tv.setPadding(24, 64, 24, 24)
+            tv.setTextIsSelectable(true)
+            val sv = android.widget.ScrollView(this)
+            sv.addView(tv)
+            setContentView(sv)
+            return
+        }
+
         tts = TextToSpeech(this, this)
-        setContent { VeeScreen(
-            onSpeak = { say(it) },
-            onCommand = { handleCommand(it) },
-            hasMicPermission = { ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
-            requestMic = { requestMicPermission() }
-        ) }
+        setContent {
+            var showGuard by remember { mutableStateOf(false) }
+            if (showGuard) {
+                BackHandler { showGuard = false }
+                GuardSetupScreen(tick = tick, onBack = { showGuard = false })
+            } else {
+                VeeScreen(
+                    onSpeak = { say(it) },
+                    onCommand = { handleCommand(it) },
+                    hasMicPermission = { ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
+                    requestMic = { requestMicPermission() },
+                    onOpenGuard = { showGuard = true }
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        tick++
     }
 
     override fun onInit(status: Int) {
@@ -126,11 +171,25 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 }
 
 @Composable
+fun VeeTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Color(0xFF79D9FF),
+            secondary = Color(0xFFB49BFF),
+            background = Color(0xFF080D1C),
+            surface = Color(0xFF14213D)
+        ),
+        content = content
+    )
+}
+
+@Composable
 fun VeeScreen(
     onSpeak: (String) -> Unit,
     onCommand: (String) -> String,
     hasMicPermission: () -> Boolean,
-    requestMic: () -> Unit
+    requestMic: () -> Unit,
+    onOpenGuard: () -> Unit
 ) {
     var heard by remember { mutableStateOf("Your assistant is ready.") }
     var reply by remember { mutableStateOf("I'm Vee. Tell me what you need.") }
@@ -175,12 +234,7 @@ fun VeeScreen(
     }
 
     val bg = Brush.verticalGradient(listOf(Color(0xFF080D1C), Color(0xFF101B35), Color(0xFF080D1C)))
-    MaterialTheme(colorScheme = darkColorScheme(
-        primary = Color(0xFF79D9FF),
-        secondary = Color(0xFFB49BFF),
-        background = Color(0xFF080D1C),
-        surface = Color(0xFF14213D)
-    )) {
+    VeeTheme {
         Box(Modifier.fillMaxSize().background(bg)) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(horizontal = 22.dp, vertical = 28.dp),
@@ -191,7 +245,9 @@ fun VeeScreen(
                         Text("VEE", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = 5.sp)
                         Text("PERSONAL AI", color = Color(0xFF79D9FF), fontSize = 10.sp, letterSpacing = 3.sp)
                     }
-                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color(0xFF9BB6D8))
+                    IconButton(onClick = onOpenGuard) {
+                        Icon(Icons.Default.Settings, contentDescription = "Guard settings", tint = Color(0xFF9BB6D8))
+                    }
                 }
                 Spacer(Modifier.height(52.dp))
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(260.dp)) {
@@ -234,6 +290,215 @@ fun VeeScreen(
                 Text("TAP TO SPEAK", color = Color(0xFF9BB6D8), fontSize = 10.sp, letterSpacing = 2.sp)
                 Spacer(Modifier.weight(1f))
                 Text("Vee can only perform actions allowed by Android.", color = Color(0xFF7086A8), fontSize = 10.sp)
+            }
+        }
+    }
+}
+
+@Composable
+fun GuardStatusRow(label: String, ok: Boolean) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            if (ok) "✓" else "✗",
+            color = if (ok) Color(0xFF6CE59A) else Color(0xFFFF7A7A),
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(label, color = Color(0xFFE2ECFF), fontSize = 14.sp)
+    }
+}
+
+@Composable
+fun GuardSetupScreen(tick: Int, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var refresh by remember { mutableStateOf(0) }
+    var keyword by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("") }
+    var enabled by remember { mutableStateOf(GuardStore.isEnabled(context)) }
+
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh++ }
+    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh++ }
+    val adminLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh++ }
+
+    fun has(p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
+
+    val stamp = tick + refresh
+    val adminComponent = ComponentName(context, VeeAdminReceiver::class.java)
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+
+    val keywordOk = remember(stamp) { GuardStore.isSet(context) }
+    val smsOk = remember(stamp) { has(Manifest.permission.RECEIVE_SMS) && has(Manifest.permission.SEND_SMS) }
+    val locationOk = remember(stamp) { has(Manifest.permission.ACCESS_FINE_LOCATION) }
+    val bgOk = remember(stamp) {
+        if (Build.VERSION.SDK_INT >= 29) has(Manifest.permission.ACCESS_BACKGROUND_LOCATION) else true
+    }
+    val adminOk = dpm.isAdminActive(adminComponent)
+
+    val bg = Brush.verticalGradient(listOf(Color(0xFF080D1C), Color(0xFF101B35), Color(0xFF080D1C)))
+    VeeTheme {
+        Box(Modifier.fillMaxSize().background(bg)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 22.dp, vertical = 12.dp)
+            ) {
+                TextButton(onClick = onBack) { Text("← Back", color = Color(0xFF79D9FF)) }
+                Text("VEE GUARD", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Text your phone from any number to find it, ring it or lock it. The text must start with your secret keyword.",
+                    color = Color(0xFF9BB6D8), fontSize = 13.sp
+                )
+                Spacer(Modifier.height(18.dp))
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xCC14213D)),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("STATUS", color = Color(0xFF8CA7CB), fontSize = 10.sp, letterSpacing = 2.sp)
+                        Spacer(Modifier.height(6.dp))
+                        GuardStatusRow("Secret keyword saved", keywordOk)
+                        GuardStatusRow("SMS permission", smsOk)
+                        GuardStatusRow("Location permission", locationOk)
+                        GuardStatusRow("Location 'all the time'", bgOk)
+                        GuardStatusRow("Device admin (lock screen)", adminOk)
+                    }
+                }
+
+                Spacer(Modifier.height(18.dp))
+                Text("1. SECRET KEYWORD", color = Color(0xFF8CA7CB), fontSize = 10.sp, letterSpacing = 2.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "One word, no spaces, starts with vee- and at least 12 characters. Only a scrambled copy is stored on this phone.",
+                    color = Color(0xFF9BB6D8), fontSize = 12.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = keyword,
+                    onValueChange = { keyword = it },
+                    label = { Text("New secret keyword") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val kw = keyword.trim()
+                        message = when {
+                            kw.contains(Regex("\\s")) -> "No spaces allowed. Use one single word."
+                            !kw.startsWith("vee-", ignoreCase = true) -> "It must start with vee-"
+                            kw.length < 12 -> "Too short. Use at least 12 characters."
+                            else -> {
+                                GuardStore.setKeyword(context, kw)
+                                keyword = ""
+                                refresh++
+                                "Keyword saved. Remember it, I can't show it again."
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Save keyword") }
+                if (message.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(message, color = Color(0xFFFFD27A), fontSize = 12.sp)
+                }
+
+                Spacer(Modifier.height(20.dp))
+                Text("2. PERMISSIONS (do these in order)", color = Color(0xFF8CA7CB), fontSize = 10.sp, letterSpacing = 2.sp)
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val list = mutableListOf(
+                            Manifest.permission.RECEIVE_SMS,
+                            Manifest.permission.SEND_SMS,
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                            Manifest.permission.RECORD_AUDIO
+                        )
+                        if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                        permLauncher.launch(list.toTypedArray())
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("A. Allow SMS, location, mic") }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        if (!locationOk) {
+                            message = "Do step A first."
+                        } else if (Build.VERSION.SDK_INT >= 29) {
+                            bgLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("B. Allow location all the time") }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                            .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+                            .putExtra(
+                                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                "Lets Vee lock your screen when you send your secret text."
+                            )
+                        try { adminLauncher.launch(i) } catch (_: Exception) { message = "Couldn't open Device admin." }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("C. Turn on Device admin (lock)") }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        } catch (_: Exception) {
+                            message = "Couldn't open battery settings."
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("D. Stop battery saver killing Vee") }
+
+                Spacer(Modifier.height(20.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Guard is switched", color = Color.White, fontSize = 14.sp)
+                        Text(if (enabled) "ON: listening for your keyword" else "OFF: ignoring all texts", color = Color(0xFF9BB6D8), fontSize = 12.sp)
+                    }
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = {
+                            enabled = it
+                            GuardStore.setEnabled(context, it)
+                        }
+                    )
+                }
+
+                Spacer(Modifier.height(20.dp))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xCC14213D)),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("TEXT FORMAT (from any phone)", color = Color(0xFF8CA7CB), fontSize = 10.sp, letterSpacing = 2.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Text("yourkeyword locate", color = Color.White, fontSize = 13.sp)
+                        Text("yourkeyword ring  (then: yourkeyword stop)", color = Color.White, fontSize = 13.sp)
+                        Text("yourkeyword torch on / torch off", color = Color.White, fontSize = 13.sp)
+                        Text("yourkeyword lock", color = Color.White, fontSize = 13.sp)
+                        Text("yourkeyword status", color = Color.White, fontSize = 13.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Wrong or missing keyword gets no reply. After 5 wrong tries a number is ignored for 24 hours.",
+                            color = Color(0xFF9BB6D8), fontSize = 12.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
             }
         }
     }
